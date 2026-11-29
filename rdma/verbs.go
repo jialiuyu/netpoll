@@ -28,6 +28,9 @@ type VerbsBackend interface {
 	DeallocPD(*PD) error
 	RegisterMR(*PD, []byte, AccessFlags) (*MR, error)
 	DeregisterMR(*MR) error
+	// CreateCQ dedicates the CQ to one poller for polling, notification and
+	// event acknowledgment. Native backends should request SINGLE_THREADED
+	// when the provider supports it.
 	CreateCQ(dev *Device, depth, compVector int) (*CQ, error)
 	DestroyCQ(*CQ) error
 	CreateQP(pd *PD, cq *CQ, sqDepth, rqDepth int) (*QP, error)
