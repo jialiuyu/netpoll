@@ -394,9 +394,15 @@ func (p *mrPool) counter(use blockUse) *atomic.Uint64 {
 func (p *mrPool) own(id BlockID, use blockUse) mrBlock {
 	m := p.meta(id)
 	m.use = use
-	state := m.state.Add(generationUnit + 1)
+	// The free-list pop grants exclusive ownership. Keep generation zero for
+	// an empty inline descriptor, including after a full generation wrap.
+	gen := uint32(m.state.Load()>>32) + 1
+	if gen == 0 {
+		gen = 1
+	}
+	m.state.Store(uint64(gen)<<32 | 1)
 	p.counter(use).Add(1)
-	return mrBlock{ID: id, gen: uint32(state >> 32)}
+	return mrBlock{ID: id, gen: gen}
 }
 
 func (p *mrPool) dataClass(n int) int {

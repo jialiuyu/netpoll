@@ -676,3 +676,132 @@ func TestManagerShutdownRetainsUnsignaledTailUntilDestroy(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+// The provider still completes all RX flushes and poll/control requests while
+// the test delays only the close fence WC (or refuses its submission).
+type closeFenceBackend struct {
+	*FakeVerbs
+	qp             atomic.Pointer[QP]
+	fenceID        atomic.Uint64
+	reject         bool
+	held           chan WC
+	destroyStarted chan struct{}
+	allowDestroy   chan struct{}
+}
+
+func (b *closeFenceBackend) PostSendChain(q *QP, wrs []SendWRDesc) (int, error) {
+	if q == b.qp.Load() && len(wrs) == 1 && wrs[0].Opcode == WRWrite && wrs[0].Signaled && wrLength(wrs[0]) == 0 {
+		b.fenceID.Store(wrs[0].WRID)
+		if b.reject {
+			return 0, syscall.EINVAL
+		}
+	}
+	return b.FakeVerbs.PostSendChain(q, wrs)
+}
+
+func (b *closeFenceBackend) PollCQBatch(cq *CQ, out []WC) (int, error) {
+	n, err := b.FakeVerbs.PollCQBatch(cq, out)
+	kept := 0
+	for _, wc := range out[:n] {
+		q := b.qp.Load()
+		if q != nil && q.Number == wc.QPN && !b.reject && wc.WRID != 0 && b.fenceID.CompareAndSwap(wc.WRID, 0) {
+			b.held <- wc
+			continue
+		}
+		out[kept] = wc
+		kept++
+	}
+	return kept, err
+}
+
+func (b *closeFenceBackend) DestroyQP(q *QP) error {
+	if q == b.qp.Load() {
+		close(b.destroyStarted)
+		<-b.allowDestroy
+	}
+	return b.FakeVerbs.DestroyQP(q)
+}
+
+func TestManagerDrainUnsignaledSQBeforeDestroy(t *testing.T) {
+	for _, mode := range []string{"delayed-fence", "refused-fence", "queued-unsignaled-flush"} {
+		t.Run(mode, func(t *testing.T) {
+			backend := &closeFenceBackend{
+				FakeVerbs: NewFakeVerbs(), reject: mode != "delayed-fence", held: make(chan WC, 1),
+				destroyStarted: make(chan struct{}), allowDestroy: make(chan struct{}),
+			}
+			a, b := connectTestPair(t, Config{DataMode: DataModeSendOnly, Backend: backend})
+			backend.qp.Store(a.transport.qp)
+			var allow sync.Once
+			unblock := func() { allow.Do(func() { close(backend.allowDestroy) }) }
+			t.Cleanup(unblock)
+			queued := mode == "queued-unsignaled-flush"
+			if queued {
+				if err := backend.SetCompletionDelay(a.transport.qp, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			payload := make([]byte, 1024)
+			if _, err := a.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if !queued {
+				if err := b.Reader().Skip(len(payload)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if s := a.manager.Stats(); s.CQEsSend != 0 || s.TXSlotsInUse != 1 {
+				t.Fatal("expected a live unsignaled MR", s)
+			}
+			finished := make(chan error, 1)
+			go func() { finished <- a.manager.Close() }() // Manager shutdown does not post an application FIN.
+			if !backend.reject {
+				var fence WC
+				select {
+				case fence = <-backend.held:
+				case <-time.After(3 * time.Second):
+					t.Fatal("missing close fence")
+				}
+				// Return a withheld CQE even if a later assertion aborts the test.
+				var restore sync.Once
+				deliver := func() {
+					restore.Do(func() {
+						backend.mu.Lock()
+						backend.enqueue(backend.cqs[a.transport.poller.cq], fakeCQE{wc: fence})
+						backend.mu.Unlock()
+					})
+				}
+				t.Cleanup(deliver)
+				awaitTransport(t, "all RX completions", func() bool { a.flow.rqMu.Lock(); defer a.flow.rqMu.Unlock(); return len(a.flow.rxPosted) == 0 })
+				select {
+				case <-backend.destroyStarted:
+					t.Fatal("destroy raced an undelivered fence")
+				default:
+				}
+				if s := a.manager.Stats(); s.TXSlotsInUse != 1 || fence.Status != WCSuccess {
+					t.Fatal("released TX DMA before the fence", fence, s)
+				}
+				deliver()
+			}
+			select {
+			case <-backend.destroyStarted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("teardown did not reach DestroyQP")
+			}
+			if got := a.manager.Stats().TXSlotsInUse; (got == 1) != (backend.reject && !queued) {
+				t.Fatal("unexpected TX references at DestroyQP entry", got)
+			}
+			unblock()
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("manager close stuck")
+			}
+			if a.manager.Stats().TXSlotsInUse != 0 {
+				t.Fatal("unconfirmed tail survived destruction")
+			}
+		})
+	}
+}

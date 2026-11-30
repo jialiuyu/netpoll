@@ -53,6 +53,7 @@ type rdmaPoller struct {
 
 	unacked  int
 	fatalErr error
+	cqFailed chan struct{} // closes when this CQ can no longer retire sends
 }
 
 var errPollerStopped = netpoll.Exception(netpoll.ErrConnClosed, "RDMA poller stopped")
@@ -68,7 +69,7 @@ func newRDMAPoller(cfg Config, cq *CQ, s *stats) (*rdmaPoller, error) {
 	p := &rdmaPoller{
 		cfg: cfg, cq: cq, stats: s, waiter: w,
 		controls: make(chan pollerCall, 64), stop: make(chan struct{}),
-		done: make(chan struct{}), finalize: make(chan chan error),
+		done: make(chan struct{}), finalize: make(chan chan error), cqFailed: make(chan struct{}),
 	}
 	p.table.init(s, cfg.Runner)
 	return p, nil
@@ -254,6 +255,7 @@ func (p *rdmaPoller) poll(remaining int) int {
 		return 0
 	}
 	if n > 0 {
+		p.table.polled += uint64(n)
 		p.table.dispatch(p.batch[:n])
 	} else if err == nil {
 		p.stats.PollCQEmpty.Add(1)
@@ -262,6 +264,9 @@ func (p *rdmaPoller) poll(remaining int) int {
 		p.fail(err)
 		return 0
 	}
+	if len(p.table.sweeps) > 0 {
+		p.table.sweepDrains(n == 0)
+	}
 	return n
 }
 
@@ -269,6 +274,7 @@ func (p *rdmaPoller) poll(remaining int) int {
 func (p *rdmaPoller) fail(cause error) {
 	if p.fatalErr == nil {
 		p.fatalErr = closedCause(cause)
+		close(p.cqFailed)
 		p.table.loseCQ(p.fatalErr)
 	}
 }

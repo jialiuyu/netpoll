@@ -32,13 +32,14 @@ type slotKey struct{ idx, gen uint16 }
 // CQE on shutdown. Keep its references until a covering signaled sequence or
 // onDestroyed, which runs only after DestroyQP has fenced further DMA.
 type pollerHandler struct {
-	onCompletion   func(WC) bool
-	notifyReadable func()
-	onHup          func(error)
-	retire         func()
-	beginShutdown  func()
-	drained        func() bool
-	onDestroyed    func()
+	onCompletion    func(WC) bool
+	notifyReadable  func()
+	onHup           func(error)
+	retire          func()
+	beginShutdown   func()
+	drained         func() bool
+	hasUnfencedTail func() bool
+	onDestroyed     func()
 }
 
 type pollerSlot struct {
@@ -53,16 +54,19 @@ type pollerSlot struct {
 type pollerTable struct {
 	// Page allocation only occurs on registration. A lookup of any 16-bit
 	// index takes two array accesses, and a slot's address remains stable.
-	pages              [256]*[256]pollerSlot
-	next               uint32
-	free               []uint16
-	byQP               map[*QP]slotKey // used only by the async fault/control path
-	s                  *stats
-	runner             func(context.Context, func())
-	retirements        sync.WaitGroup
-	cqLost             bool
-	pendingLeaseQueue  retryQueue
-	deferredGrantSends retryQueue
+	pages                [256]*[256]pollerSlot
+	next                 uint32
+	free                 []uint16
+	byQP                 map[*QP]slotKey // used only by the async fault/control path
+	s                    *stats
+	runner               func(context.Context, func())
+	retirements          sync.WaitGroup
+	cqLost               bool
+	maxCQE               int // Device maximum; a provider may round up the requested CQ size.
+	polled               uint64
+	sweeps               map[slotKey]uint64 // post-ERR positions, only for uncovered SQ tails
+	pendingLeaseQueue    retryQueue
+	deferredControlSends retryQueue
 }
 
 func (t *pollerTable) init(s *stats, runner func(context.Context, func())) {
@@ -146,6 +150,7 @@ func (t *pollerTable) remove(k slotKey) {
 		s.handler.onDestroyed()
 	}
 	s.completeDrain()
+	delete(t.sweeps, k)
 	delete(t.byQP, s.qp)
 	*s = pollerSlot{gen: s.gen%maxWRGeneration + 1}
 	t.free = append(t.free, k.idx)
@@ -165,21 +170,50 @@ func (s *pollerSlot) completeDrain() {
 	}
 }
 
-// drainReady is requested on the owner after ModifyQPToError. Only completions
-// routed to this slot, its removal, or an unusable CQ can finish the wait.
+// drainReady is requested on the owner after ModifyQPToError.
 func (t *pollerTable) drainReady(k slotKey) <-chan struct{} {
 	s := t.slot(k)
 	if s == nil || t.cqLost {
 		return drainedSlot
 	}
-	if s.handler.drained == nil || s.handler.drained() {
-		s.completeDrain()
-		return drainedSlot
-	}
 	if s.drain == nil {
 		s.drain = make(chan struct{})
 	}
-	return s.drain
+	done := s.drain
+	t.checkDrain(k, s)
+	return done
+}
+
+func (t *pollerTable) checkDrain(k slotKey, s *pollerSlot) {
+	if s.handler.drained != nil && !s.handler.drained() {
+		return
+	}
+	if s.handler.hasUnfencedTail == nil || !s.handler.hasUnfencedTail() {
+		s.completeDrain()
+		delete(t.sweeps, k)
+		return
+	}
+	if t.sweeps == nil {
+		t.sweeps = make(map[slotKey]uint64)
+	}
+	if _, already := t.sweeps[k]; !already {
+		t.sweeps[k] = t.polled
+	}
+}
+
+// After ERR, consume the CQEs already queued for an uncovered tail. An
+// empty poll proves this, as does reading a full device CQ capacity on a
+// busy shared CQ. A provider may still generate a later flush; retain every
+// unconfirmed DMA reference until DestroyQP succeeds.
+func (t *pollerTable) sweepDrains(empty bool) {
+	for k, start := range t.sweeps {
+		if empty || t.maxCQE > 0 && t.polled-start >= uint64(t.maxCQE) {
+			if s := t.slot(k); s != nil {
+				s.completeDrain()
+			}
+			delete(t.sweeps, k)
+		}
+	}
 }
 
 func (t *pollerTable) fault(k slotKey, err error) {
@@ -223,7 +257,7 @@ func (t *pollerTable) failAll(err error) {
 		t.slot(k).faulted = true
 	}
 	t.pendingLeaseQueue.cancel(slotKey{}, true)
-	t.deferredGrantSends.cancel(slotKey{}, true)
+	t.deferredControlSends.cancel(slotKey{}, true)
 	for _, k := range t.byQP {
 		t.submitHup(t.slot(k), err)
 	}
@@ -231,6 +265,7 @@ func (t *pollerTable) failAll(err error) {
 
 func (t *pollerTable) loseCQ(err error) {
 	t.cqLost = true
+	t.sweeps = nil
 	t.failAll(err)
 	for _, k := range t.byQP {
 		t.slot(k).completeDrain()
@@ -310,8 +345,8 @@ func (t *pollerTable) dispatchBatch(wcs []WC) {
 		if s.handler.onCompletion != nil {
 			ready = s.handler.onCompletion(w)
 		}
-		if s.drain != nil && s.handler.drained() {
-			s.completeDrain()
+		if s.drain != nil {
+			t.checkDrain(k, s)
 		}
 		if w.Status != WCSuccess {
 			// Quiescing a connection precedes its planned flush. A flush
@@ -345,7 +380,7 @@ func (t *pollerTable) dispatchBatch(wcs []WC) {
 
 type pendingKey struct {
 	slotKey
-	leaseID uint16
+	workID uint32
 }
 type pendingWork struct {
 	key    pendingKey
@@ -423,7 +458,7 @@ func (t *pollerTable) queueLease(k slotKey, id uint16, try func() bool, cancel f
 	if s == nil || s.faulted {
 		return false
 	}
-	if !t.pendingLeaseQueue.enqueue(pendingWork{pendingKey{k, id}, try, cancel}) {
+	if !t.pendingLeaseQueue.enqueue(pendingWork{pendingKey{k, uint32(id)}, try, cancel}) {
 		return false
 	}
 	t.s.LeaseQueued.Add(1)
@@ -432,15 +467,23 @@ func (t *pollerTable) queueLease(k slotKey, id uint16, try func() bool, cancel f
 
 func (t *pollerTable) deferGrant(k slotKey, id uint16, try func() bool, cancel func()) bool {
 	s := t.slot(k)
-	return s != nil && !s.faulted && t.deferredGrantSends.enqueue(pendingWork{pendingKey{k, id}, try, cancel})
+	return s != nil && !s.faulted && t.deferredControlSends.enqueue(pendingWork{pendingKey{k, uint32(id)}, try, cancel})
+}
+
+// Lease IDs use all 16 bits. The wider local key gives each connection one
+// distinct pending credit send in the same fair control-send queue.
+func (t *pollerTable) deferCredit(k slotKey, try func() bool) {
+	if s := t.slot(k); s != nil && !s.faulted {
+		t.deferredControlSends.enqueue(pendingWork{key: pendingKey{k, 1 << 16}, try: try})
+	}
 }
 
 func (t *pollerTable) retryPending() {
 	t.pendingLeaseQueue.retry()
-	t.deferredGrantSends.retry()
+	t.deferredControlSends.retry()
 }
 
 func (t *pollerTable) cancelPending(k slotKey) {
 	t.pendingLeaseQueue.cancel(k, false)
-	t.deferredGrantSends.cancel(k, false)
+	t.deferredControlSends.cancel(k, false)
 }

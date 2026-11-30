@@ -494,7 +494,8 @@ func (b *FakeVerbs) transfer(q *fakeQP, wr SendWRDesc) WCStatus {
 		return RNRRetryExcErr
 	}
 	var dest []byte
-	if wr.Opcode == WRWrite || wr.Opcode == WRWriteWithImm {
+	// IBTA Vol. 1 C9-88 exempts zero-length RC WRITEs from the R_Key check.
+	if len(payload) > 0 && (wr.Opcode == WRWrite || wr.Opcode == WRWriteWithImm) {
 		var ok bool
 		dest, ok = registeredSlice(b.remote[wr.RKey], peer.pd, wr.RemoteAddr, uint32(len(payload)), AccessRemoteWrite)
 		if !ok {

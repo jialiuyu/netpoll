@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/netpoll"
 )
@@ -54,11 +55,13 @@ type Manager struct {
 	admissionErr error
 	next         int
 	conns        map[*QP]*managedQP
+	poolPulse    atomic.Pointer[poolPulse]
 	closeMu      sync.Mutex // serializes shutdown and retries of backend teardown
 }
 
 type managedPoller struct {
 	*rdmaPoller
+	window      sendWindow
 	flushTokens chan struct{}
 	cqDestroyed bool // Close only
 }
@@ -74,6 +77,7 @@ type managedQP struct {
 	mu                           sync.Mutex // serializes OOB detach and teardown, never held by the poller
 	unwatch                      func()
 	quiesced, inError, destroyed bool
+	beforeClose, afterDestroy    func()
 }
 
 // NewManager opens the selected device and starts its completion and control loops.
@@ -121,12 +125,9 @@ func (m *Manager) open(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	// Both queues can flush. Bound concurrent transitions conservatively even
-	// for SQDepth > RQDepth. With a small CQ, serialize QP error transitions.
-	limit := m.cfg.CQDepth / m.cfg.RQDepth / 2
-	if sqLimit := int(uint64(m.cfg.CQDepth) / worstFlush); sqLimit < limit {
-		limit = sqLimit
-	}
+	// Reserve half the CQ for normal completions while both SQ and RQ flush.
+	// Divide successively so doubling worstFlush cannot overflow.
+	limit := int(uint64(m.cfg.CQDepth) / worstFlush / 2)
 	if limit < 1 {
 		limit = 1
 	}
@@ -139,10 +140,14 @@ func (m *Manager) open(cfg Config) error {
 		if err != nil {
 			return errors.Join(err, m.backend.DestroyCQ(cq))
 		}
+		p.table.maxCQE = m.dev.MaxCQE
 		m.pollers = append(m.pollers, &managedPoller{rdmaPoller: p, flushTokens: make(chan struct{}, limit)})
 		p.start()
 	}
 	m.pool, err = newMRPool(m.cfg, m.pd, &m.stats, func() {
+		if pulse := m.poolPulse.Swap(nil); pulse != nil {
+			close(pulse.ready)
+		}
 		for _, p := range m.pollers {
 			p.wake()
 		}
@@ -165,7 +170,9 @@ func (m *Manager) Stats() StatsSnapshot { return m.stats.snapshot() }
 
 // newQP reserves a slot before any work can be posted. Creation and teardown
 // are control-plane operations. Only the CQ owner installs or retires slots.
-func (m *Manager) newQP(h pollerHandler) (*managedQP, error) {
+func (m *Manager) newQP(h pollerHandler) (*managedQP, error) { return m.bindQP(h, nil) }
+
+func (m *Manager) bindQP(h pollerHandler, bind func(*managedQP)) (*managedQP, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -188,6 +195,9 @@ func (m *Manager) newQP(h pollerHandler) (*managedQP, error) {
 			return nil, err
 		}
 		c := &managedQP{manager: m, poller: owner, qp: q}
+		if bind != nil {
+			bind(c)
+		}
 		handler := h
 		// Retirement is manager-owned. A notification running on the configured
 		// Runner can itself close this QP or Manager.
@@ -308,12 +318,18 @@ func (c *managedQP) close() error {
 	if c.key.gen == 0 {
 		err = c.manager.backend.DestroyQP(c.qp)
 	} else {
+		if c.beforeClose != nil {
+			c.beforeClose()
+		}
 		err = c.flushAndDestroy()
 	}
 	if err != nil {
 		return err
 	}
 	c.destroyed = true
+	if c.key.gen != 0 && c.afterDestroy != nil {
+		c.afterDestroy()
+	}
 	c.manager.mu.Lock()
 	delete(c.manager.conns, c.qp)
 	c.manager.mu.Unlock()

@@ -607,3 +607,16 @@ func TestFakeDeviceFatalAndInvalidEvents(t *testing.T) {
 		t.Fatalf("event=%+v", event)
 	}
 }
+
+func TestFakeZeroLengthWriteFence(t *testing.T) {
+	p := newFakePair(t, 4, 1, 8)
+	p.ready(t)
+	p.send(t, SendWRDesc{Opcode: WRWrite, WRID: 37, Signaled: true})
+	cq := p.poll(t, p.a.cq)
+	if len(cq) != 1 || cq[0].WRID != 37 || cq[0].Status != WCSuccess || cq[0].Opcode != WCRDMAWrite {
+		t.Fatal(cq)
+	}
+	if wc := p.poll(t, p.z.cq); len(wc) != 0 {
+		t.Fatal("zero length WRITE generated a remote CQE", wc)
+	}
+}

@@ -407,3 +407,35 @@ func TestSlotRetirementIndependentOfBlockedRunner(t *testing.T) {
 		t.Fatal("wait returned before retirement")
 	}
 }
+
+func TestSlotUnfencedTailWaitsForCurrentCQ(t *testing.T) {
+	for _, boundary := range []string{"empty", "capacity", "lost"} {
+		t.Run(boundary, func(t *testing.T) {
+			table := newSlotTable()
+			table.maxCQE = 8
+			_, k := registerSlot(t, table, 31, pollerHandler{drained: func() bool { return true }, hasUnfencedTail: func() bool { return true }})
+			done := table.drainReady(k)
+			table.polled = 7
+			table.sweepDrains(false)
+			select {
+			case <-done:
+				t.Fatal("destroy released before CQ boundary")
+			default:
+			}
+			switch boundary {
+			case "empty":
+				table.sweepDrains(true)
+			case "capacity":
+				table.polled++
+				table.sweepDrains(false)
+			case "lost":
+				table.loseCQ(errors.New("lost CQ"))
+			}
+			select {
+			case <-done:
+			default:
+				t.Fatal("teardown stuck")
+			}
+		})
+	}
+}
