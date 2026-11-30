@@ -38,17 +38,18 @@ var errManagerClosed = netpoll.Exception(netpoll.ErrConnClosed, "RDMA manager cl
 // Manager owns the device, protection domain, registered memory and one CQ
 // per poller. Its control plane listens for device events and OOB disconnects.
 type Manager struct {
-	cfg       Config
-	backend   VerbsBackend
-	dev       *Device
-	pd        *PD
-	pool      *mrPool
-	stats     stats
-	pollers   []*managedPoller // immutable after startup; also used by the pool wake callback
-	oob       *oobMonitor
-	cancel    context.CancelFunc
-	asyncDone chan struct{}
-	oobFaults sync.WaitGroup
+	autoThreshold bool
+	cfg           Config
+	backend       VerbsBackend
+	dev           *Device
+	pd            *PD
+	pool          *mrPool
+	stats         stats
+	pollers       []*managedPoller // immutable after startup; also used by the pool wake callback
+	oob           *oobMonitor
+	cancel        context.CancelFunc
+	asyncDone     chan struct{}
+	oobFaults     sync.WaitGroup
 
 	mu           sync.Mutex // admission and the live QP registry; never taken by the CQ owner
 	closed       bool
@@ -77,6 +78,8 @@ type managedQP struct {
 	mu                           sync.Mutex // serializes OOB detach and teardown, never held by the poller
 	unwatch                      func()
 	quiesced, inError, destroyed bool
+	reset                        bool   // setupMu publishes the INIT result before quiesce returns
+	releaseManager               func() // dialer-owned manager reference, released after QP retirement
 	beforeClose, afterDestroy    func()
 }
 
@@ -90,10 +93,10 @@ func NewManager(cfg Config) (*Manager, error) {
 			return nil, err
 		}
 	}
-	m := &Manager{backend: b, conns: make(map[*QP]*managedQP)}
+	m := &Manager{autoThreshold: cfg.LargeWriteThreshold == 0, backend: b, conns: make(map[*QP]*managedQP)}
 	m.dev, err = b.OpenDevice(cfg.DeviceName)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(errDeviceUnavailable, err)
 	}
 	cfg.Backend = b
 	if err = m.open(cfg); err != nil {
@@ -113,7 +116,7 @@ func (m *Manager) open(cfg Config) error {
 		return err
 	}
 	if !port.Active {
-		return fmt.Errorf("rdma: port %d is inactive", m.cfg.PortNum)
+		return fmt.Errorf("%w: port %d is inactive", errDeviceUnavailable, m.cfg.PortNum)
 	}
 	// Transitioning one QP to ERR can produce a CQE for every posted WR,
 	// including unsignaled sends. That burst cannot be subdivided by software.
@@ -230,6 +233,10 @@ func (m *Manager) bindQP(h pollerHandler, bind func(*managedQP)) (*managedQP, er
 func (c *managedQP) watchOOB(fd int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.watchOOBLocked(fd)
+}
+
+func (c *managedQP) watchOOBLocked(fd int) error {
 	if c.quiesced || c.destroyed {
 		return errManagerClosed
 	}
@@ -242,7 +249,7 @@ func (c *managedQP) watchOOB(fd int) error {
 		m.oobFaults.Add(1)
 		go func() {
 			defer m.oobFaults.Done()
-			_ = c.poller.call(func() error { c.poller.table.fault(c.key, closedCause(errors.New("OOB disconnected"))); return nil })
+			_ = c.poller.call(func() error { c.poller.table.observeOOB(c.key); return nil })
 		}()
 	})
 	if err == nil {
@@ -291,7 +298,7 @@ func (m *Manager) listenAsync(ctx context.Context) {
 
 func (m *Manager) faultDevice(err error, loseCQ bool) {
 	m.mu.Lock()
-	m.admissionErr = err
+	m.admissionErr = errors.Join(errDeviceUnavailable, err)
 	m.mu.Unlock()
 	for _, p := range m.pollers {
 		_ = p.call(func() error {
@@ -333,6 +340,10 @@ func (c *managedQP) close() error {
 	c.manager.mu.Lock()
 	delete(c.manager.conns, c.qp)
 	c.manager.mu.Unlock()
+	if c.releaseManager != nil {
+		c.releaseManager()
+		c.releaseManager = nil
+	}
 	return nil
 }
 
@@ -342,9 +353,12 @@ func (c *managedQP) flushAndDestroy() error {
 	defer func() { <-c.poller.flushTokens }()
 	if !c.quiesced {
 		if err := p.call(func() error {
-			p.table.quiesce(c.key)
-			if h := p.table.handler(c.key); h != nil && h.beginShutdown != nil {
-				h.beginShutdown()
+			if slot := p.table.slot(c.key); slot != nil {
+				faulted := slot.faulted
+				p.table.quiesce(c.key)
+				if slot.handler.beginShutdown != nil {
+					slot.handler.beginShutdown(faulted)
+				}
 			}
 			return nil
 		}); err != nil {
@@ -357,7 +371,7 @@ func (c *managedQP) flushAndDestroy() error {
 		}
 	}
 	var transitionErr error
-	if !c.inError {
+	if !c.inError && !c.reset {
 		transitionErr = m.backend.ModifyQPToError(c.qp)
 		c.inError = transitionErr == nil
 	}

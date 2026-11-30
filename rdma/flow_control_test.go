@@ -169,11 +169,7 @@ func flowTestConn(t *testing.T, window int64) (*RDMAConnection, *flowRecorder) {
 }
 
 func TestFlowCloseFencesUnsignaledTail(t *testing.T) {
-	for _, accepted := range []bool{true, false} {
-		name := "refused"
-		if accepted {
-			name = "accepted"
-		}
+	for _, name := range []string{"accepted", "refused", "peer-FIN", "OOB-failure", "faulted-slot"} {
 		t.Run(name, func(t *testing.T) {
 			c, b := flowTestConn(t, 0)
 			h, err := c.allocTX(17, time.Now().Add(time.Second))
@@ -188,18 +184,23 @@ func TestFlowCloseFencesUnsignaledTail(t *testing.T) {
 				t.Fatal(n, err, b.sent)
 			}
 			data, ctrl, fin, ring := c.flow.data, c.flow.ctrl, c.flow.fin, c.flow.ring
-			if !accepted {
+			switch name {
+			case "refused":
 				b.sendLimit = 0
+			case "peer-FIN":
+				c.finSeen.Store(true)
+			case "OOB-failure":
+				c.recordFailure(errors.New("OOB disconnected"))
 			}
-			c.stopPosting()
-			c.stopPosting()
+			c.stopPosting(name == "faulted-slot")
+			c.stopPosting(name == "faulted-slot")
 			if _, err := c.tryPost(w, nil, immediate{Type: DATA_SEND}, 17, false); !errors.Is(err, netpoll.ErrConnClosed) {
 				t.Fatal("application post after shutdown", err)
 			}
 			if c.manager.Stats().TXSlotsInUse != 1 || c.flow.data != data || c.flow.ctrl != ctrl || c.flow.fin != fin || c.flow.ring != ring {
 				t.Fatal("early release or a debit for the empty WRITE")
 			}
-			if accepted {
+			if name == "accepted" {
 				if c.flowDrained() || len(b.sent) != 2 {
 					t.Fatal("destroy allowed before fence completion", b.sent)
 				}
@@ -215,8 +216,8 @@ func TestFlowCloseFencesUnsignaledTail(t *testing.T) {
 					t.Fatal("fence did not retire the unsignaled prefix")
 				}
 			} else {
-				if !c.flowDrained() || !c.flowHasTail() {
-					t.Fatal("unaccepted fence lost outstanding tail")
+				if len(b.sent) != 1 || !c.flowDrained() || !c.flowHasTail() {
+					t.Fatal("uncovered tail must wait for DestroyQP without a peer probe", b.sent)
 				}
 				c.destroyFlow()
 				if c.manager.Stats().TXSlotsInUse != 0 {

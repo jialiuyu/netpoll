@@ -547,17 +547,7 @@ func (r *RDMAReader) Release() error {
 	// Release on a detached Slice hands back its transport resources. Keep any
 	// unread bytes independently readable, including after connection shutdown.
 	if !r.primary {
-		for i := range r.parts {
-			p := &r.parts[i]
-			if p.block.cached {
-				continue
-			}
-			old := p.block
-			b := cachedBacking(old.data[p.begin:p.end])
-			*p = readRange{b, 0, len(b.data)}
-			s.drop(old)
-			held = true
-		}
+		held = r.detachUnread() || held
 	}
 	s.flushSpill()
 	if held {
@@ -570,15 +560,38 @@ func (r *RDMAReader) Release() error {
 	return nil
 }
 
+// detachUnread replaces the reader's remaining MR references with independent
+// copies. Exposed views and child readers retain their own references.
+func (r *RDMAReader) detachUnread() bool {
+	changed := false
+	for i := range r.parts {
+		p := &r.parts[i]
+		if p.block.cached {
+			continue
+		}
+		old := p.block
+		b := cachedBacking(old.data[p.begin:p.end])
+		*p = readRange{b, 0, len(b.data)}
+		r.stream.drop(old)
+		changed = true
+	}
+	return changed
+}
+
 // shutdown runs after fencing the QP and stopping the sole publisher. Exposed
-// slices stay valid until Release; unexposed primary bytes can be discarded.
+// slices stay valid until Release. An ordered peer close leaves the final bytes
+// readable after the QP and pool are gone.
 func (r *RDMAReader) shutdown() {
 	s := r.stream
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopped = true
 	r.ingest()
-	r.consume(r.buffered, nil)
+	if errors.Is(r.endErr, netpoll.ErrEOF) && s.conn.closeBy.Load() != 1 {
+		r.detachUnread()
+	} else {
+		r.consume(r.buffered, nil)
+	}
 	for s.live != 0 {
 		s.released.Wait()
 	}

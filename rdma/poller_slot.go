@@ -35,8 +35,9 @@ type pollerHandler struct {
 	onCompletion    func(WC) bool
 	notifyReadable  func()
 	onHup           func(error)
+	deferOrderedHUP func() bool
 	retire          func()
-	beginShutdown   func()
+	beginShutdown   func(faulted bool)
 	drained         func() bool
 	hasUnfencedTail func() bool
 	onDestroyed     func()
@@ -64,6 +65,7 @@ type pollerTable struct {
 	cqLost               bool
 	maxCQE               int // Device maximum; a provider may round up the requested CQ size.
 	polled               uint64
+	oobClosed            map[slotKey]uint64 // CQ position when the peer's TCP HUP was observed
 	sweeps               map[slotKey]uint64 // post-ERR positions, only for uncovered SQ tails
 	pendingLeaseQueue    retryQueue
 	deferredControlSends retryQueue
@@ -151,6 +153,7 @@ func (t *pollerTable) remove(k slotKey) {
 	}
 	s.completeDrain()
 	delete(t.sweeps, k)
+	delete(t.oobClosed, k)
 	delete(t.byQP, s.qp)
 	*s = pollerSlot{gen: s.gen%maxWRGeneration + 1}
 	t.free = append(t.free, k.idx)
@@ -216,6 +219,32 @@ func (t *pollerTable) sweepDrains(empty bool) {
 	}
 }
 
+// TCP HUP can overtake software dispatch of the peer's final receive CQEs.
+// An empty CQ, or one physical CQ capacity of later polls, fences everything
+// that was already on the CQ when the monitor observed the socket close.
+func (t *pollerTable) observeOOB(k slotKey) {
+	if s := t.slot(k); s == nil || s.faulted || t.cqLost {
+		return
+	}
+	if t.oobClosed == nil {
+		t.oobClosed = make(map[slotKey]uint64)
+	}
+	t.oobClosed[k] = t.polled
+}
+
+func (t *pollerTable) finishOOB(empty bool) {
+	for k, pos := range t.oobClosed {
+		if !empty && (t.maxCQE == 0 || t.polled-pos < uint64(t.maxCQE)) {
+			continue
+		}
+		delete(t.oobClosed, k)
+		s := t.slot(k)
+		if s != nil && !s.faulted && (s.handler.deferOrderedHUP == nil || !s.handler.deferOrderedHUP()) {
+			t.fault(k, closedCause(errors.New("OOB disconnected")))
+		}
+	}
+}
+
 func (t *pollerTable) fault(k slotKey, err error) {
 	s := t.slot(k)
 	if s == nil || s.faulted {
@@ -266,6 +295,7 @@ func (t *pollerTable) failAll(err error) {
 func (t *pollerTable) loseCQ(err error) {
 	t.cqLost = true
 	t.sweeps = nil
+	t.oobClosed = nil
 	t.failAll(err)
 	for _, k := range t.byQP {
 		t.slot(k).completeDrain()

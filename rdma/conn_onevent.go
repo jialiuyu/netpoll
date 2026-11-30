@@ -25,6 +25,8 @@ import (
 )
 
 type connEvents struct {
+	acceptPending atomic.Bool // server handshake handed off, callbacks not yet activated
+	orderedHUP    atomic.Bool // FIN followed by an OOB hangup behind the CQ fence
 	processing    atomic.Bool
 	barrier       sync.Mutex // serializes Prepare, Connect and Request with teardown
 	request       atomic.Pointer[netpoll.OnRequest]
@@ -59,7 +61,22 @@ func (c *RDMAConnection) activateCallbacks(prepare netpoll.OnPrepare, connect ne
 	}
 	e.processing.Store(false)
 	e.barrier.Unlock()
+	if e.acceptPending.Swap(false) && e.orderedHUP.Load() && e.request.Load() == nil && c.markClosing(2) {
+		go func() { _ = c.transport.close() }()
+	}
 	c.scheduleRequest()
+}
+
+// A registered request handler owns an ordered stream until the final bytes
+// are consumed. scheduleRequest then retires it on FIN. A synchronous reader
+// has no such callback, so teardown detaches its unread bytes immediately.
+func (c *RDMAConnection) deferOrderedHUP() bool {
+	if !c.finSeen.Load() {
+		return false
+	}
+	e := &c.events
+	e.orderedHUP.Store(true)
+	return e.acceptPending.Load() || e.request.Load() != nil
 }
 
 func (c *RDMAConnection) SetOnRequest(fn netpoll.OnRequest) error {

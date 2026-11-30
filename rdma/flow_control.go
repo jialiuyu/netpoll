@@ -610,7 +610,7 @@ func (c *RDMAConnection) finishSend(seq uint32) error {
 	return nil
 }
 
-func (c *RDMAConnection) prepostReceives(deadline time.Time) error {
+func (c *RDMAConnection) prepostReceives(deadline time.Time, admission bool) error {
 	f := &c.flow
 	for {
 		f.rqMu.Lock()
@@ -626,7 +626,7 @@ func (c *RDMAConnection) prepostReceives(deadline time.Time) error {
 		var batch [64]recvReturn
 		n := lesser(left, len(batch))
 		for i := 0; i < n; i++ {
-			b, err := c.allocBlock(c.cfg.RecvSlotSize, useRX, deadline)
+			b, err := c.allocBlockForSetup(c.cfg.RecvSlotSize, useRX, deadline, admission)
 			if err != nil {
 				for _, v := range batch[:i] {
 					c.pool.release(v.block)
@@ -789,12 +789,15 @@ func (c *RDMAConnection) repostAndUnlock(flush bool) error {
 }
 
 // stopPosting runs on the CQ owner before moving the QP to ERR. If the
-// last send was unsignaled, append a signaled WR to cover that prefix.
-func (c *RDMAConnection) stopPosting() {
+// last send was unsignaled and the peer is still available, append a signaled
+// WR to cover that prefix. After a FIN or transport failure, the peer's QP
+// can already be in ERR. The CQ sweep and DestroyQP fence the remaining DMA.
+func (c *RDMAConnection) stopPosting(faulted bool) {
 	f := &c.flow
 	f.sqMu.Lock()
 	pending := f.next - f.retired
-	if !f.sqClosed && c.transport.poller.fatalErr == nil && pending > 0 && pending < uint64(len(f.tx)) &&
+	peerAvailable := !faulted && !c.finSeen.Load() && c.failure.Load() == nil
+	if peerAvailable && !f.sqClosed && c.transport.poller.fatalErr == nil && pending > 0 && pending < uint64(len(f.tx)) &&
 		!f.tx[(f.next-1)%uint64(len(f.tx))].signaled {
 		// IBTA Vol. 1 §9.4.3 and C9-88: a zero-byte RC RDMA WRITE
 		// has no remote R_Key check. Without immediate it consumes no RQ

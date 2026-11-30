@@ -264,6 +264,9 @@ func (p *rdmaPoller) poll(remaining int) int {
 		p.fail(err)
 		return 0
 	}
+	if len(p.table.oobClosed) > 0 {
+		p.table.finishOOB(n == 0)
+	}
 	if len(p.table.sweeps) > 0 {
 		p.table.sweepDrains(n == 0)
 	}

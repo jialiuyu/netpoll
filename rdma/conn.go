@@ -106,13 +106,25 @@ type RDMAConnection struct {
 // newRDMAConnection prepares all receives in INIT. The control plane can now
 // advertise localHello; connectPeer installs the remote parameters separately.
 func newRDMAConnection(m *Manager, local, remote net.Addr) (*RDMAConnection, error) {
+	return prepareConnection(m, local, remote, time.Now().Add(m.cfg.HandshakeTimeout), m.cfg.WriteTargetMode, false)
+}
+
+func newHandshakeConnection(m *Manager, local, remote net.Addr, deadline time.Time, target WriteTargetMode) (*RDMAConnection, error) {
+	return prepareConnection(m, local, remote, deadline, target, true)
+}
+
+func prepareConnection(m *Manager, local, remote net.Addr, deadline time.Time, target WriteTargetMode, negotiating bool) (*RDMAConnection, error) {
 	cfg := m.cfg
+	cfg.WriteTargetMode = target
+	if target == WriteTargetLease && m.autoThreshold {
+		cfg.LargeWriteThreshold = 16 << 10
+	}
 	// Allow two descriptor windows beyond the defer-credit threshold for
 	// already posted waves. Only a lease can publish 16 extents at once.
 	perWave := MaxExtentsPerGrant
 	if cfg.DataMode == DataModeSendOnly {
 		perWave = 1
-	} else if cfg.WriteTargetMode == WriteTargetStaticRing {
+	} else if !negotiating && cfg.WriteTargetMode == WriteTargetStaticRing {
 		perWave = 2 // a write may wrap at the end of the ring
 	}
 	if uint64(cfg.RQDepth) > (1<<31)/uint64(4*perWave) {
@@ -142,10 +154,11 @@ func newRDMAConnection(m *Manager, local, remote net.Addr) (*RDMAConnection, err
 	c.initEvents()
 	c.setupMu.Lock()
 	_, err = m.bindQP(pollerHandler{
-		onCompletion: c.complete, notifyReadable: c.notifyReadable, onHup: c.recordFailure,
+		onCompletion: c.complete, notifyReadable: c.notifyReadable, onHup: c.recordFailure, deferOrderedHUP: c.deferOrderedHUP,
 		beginShutdown: c.stopPosting, drained: c.flowDrained, hasUnfencedTail: c.flowHasTail, onDestroyed: c.destroyFlow,
 	}, func(q *managedQP) {
 		c.transport = q
+		q.reset = true
 		q.beforeClose = c.quiesce
 		q.afterDestroy = c.releaseConnection
 	})
@@ -154,12 +167,12 @@ func newRDMAConnection(m *Manager, local, remote net.Addr) (*RDMAConnection, err
 		return nil, err
 	}
 	err = m.backend.ModifyQPToInit(c.transport.qp, cfg.PortNum)
-	deadline := time.Now().Add(cfg.HandshakeTimeout)
+	c.transport.reset = err != nil
 	if err == nil && cfg.WriteTargetMode == WriteTargetStaticRing {
-		c.ring, err = c.allocBlock(cfg.StaticRingSize, useStaticRing, deadline)
+		c.ring, err = c.allocBlockForSetup(cfg.StaticRingSize, useStaticRing, deadline, negotiating)
 	}
 	if err == nil {
-		err = c.prepostReceives(deadline)
+		err = c.prepostReceives(deadline, negotiating)
 	}
 	c.setupMu.Unlock()
 	if err != nil {
@@ -172,6 +185,11 @@ func newRDMAConnection(m *Manager, local, remote net.Addr) (*RDMAConnection, err
 }
 
 func (c *RDMAConnection) localHello() HelloFrame {
+	c.setupMu.Lock()
+	defer c.setupMu.Unlock()
+	if c.closeBy.Load() != 0 {
+		return HelloFrame{}
+	}
 	h := HelloFrame{
 		DataMode:             c.cfg.DataMode,
 		WriteTargetMode:      c.cfg.WriteTargetMode,
@@ -192,6 +210,10 @@ func (c *RDMAConnection) localHello() HelloFrame {
 }
 
 func (c *RDMAConnection) connectPeer(peer HelloFrame) error {
+	return c.connectNegotiated(peer, c.cfg.DataMode, c.cfg.WriteTargetMode, c.cfg.GIDIndex, 0)
+}
+
+func (c *RDMAConnection) connectNegotiated(peer HelloFrame, data DataMode, target WriteTargetMode, gidIndex int, localPSN uint32) error {
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
 	if c.closeBy.Load() != 0 || c.active.Load() {
@@ -200,21 +222,30 @@ func (c *RDMAConnection) connectPeer(peer HelloFrame) error {
 	if peer.RecvSlotSize != recvBlockSize || peer.ReservedCtrlCredits != reservedCtrl || peer.InitialDataRQCredits == 0 {
 		return errors.New("rdma: invalid peer receive geometry")
 	}
-	if c.cfg.WriteTargetMode == WriteTargetStaticRing {
+	if target == WriteTargetStaticRing {
 		size := peer.StaticRingSize
 		if size < 64<<10 || size > 4<<20 || size&(size-1) != 0 || peer.StaticRingAddr > math.MaxUint64-uint64(size) {
 			return errors.New("rdma: invalid remote ring")
 		}
 	}
+	if target == WriteTargetLease && c.ring.gen != 0 {
+		c.pool.release(c.ring)
+		c.ring = mrBlock{}
+	}
+	c.cfg.DataMode = data
+	c.cfg.WriteTargetMode = target
+	if target == WriteTargetLease && c.manager.autoThreshold {
+		c.cfg.LargeWriteThreshold = 16 << 10
+	}
 	c.peer = peer
 	if err := c.initPeerCredits(); err != nil {
 		return err
 	}
-	path := QPPath{QPN: peer.QPN, PSN: peer.PSN, GID: peer.GID, LID: peer.LID, MTU: peer.MTU, GIDIndex: c.cfg.GIDIndex}
+	path := QPPath{QPN: peer.QPN, PSN: peer.PSN, GID: peer.GID, LID: peer.LID, MTU: peer.MTU, GIDIndex: gidIndex}
 	if err := c.manager.backend.ModifyQPToRTR(c.transport.qp, path); err != nil {
 		return err
 	}
-	if err := c.manager.backend.ModifyQPToRTS(c.transport.qp, 0); err != nil {
+	if err := c.manager.backend.ModifyQPToRTS(c.transport.qp, localPSN); err != nil {
 		return err
 	}
 	c.active.Store(true)
@@ -369,6 +400,10 @@ func (c *RDMAConnection) waitResource(ch <-chan struct{}, deadline time.Time) er
 }
 
 func (c *RDMAConnection) allocBlock(n int, use blockUse, deadline time.Time) (mrBlock, error) {
+	return c.allocBlockForSetup(n, use, deadline, false)
+}
+
+func (c *RDMAConnection) allocBlockForSetup(n int, use blockUse, deadline time.Time, admission bool) (mrBlock, error) {
 	for {
 		b, err := c.pool.tryAllocBlock(n, use)
 		if !errors.Is(err, ErrPoolBusy) {
@@ -378,6 +413,18 @@ func (c *RDMAConnection) allocBlock(n int, use blockUse, deadline time.Time) (mr
 		b, err = c.pool.tryAllocBlock(n, use)
 		if !errors.Is(err, ErrPoolBusy) {
 			return b, err
+		}
+		if admission && c.pool.stats.PinnedBytes.Load()+uint64(c.pool.slabSize) > uint64(c.pool.maxPinned) {
+			// The last slab may be between accounting and publishing its free
+			// blocks. Wait for an outstanding growth of this class, otherwise
+			// make one final allocation before negotiating rejection or fallback.
+			class := class4K
+			if use == useStaticRing {
+				class = classRing
+			}
+			if !c.pool.classes[class].requested.Load() {
+				return c.pool.tryAllocBlock(n, use)
+			}
 		}
 		if err = c.waitResource(wait, deadline); err != nil {
 			return mrBlock{}, err
