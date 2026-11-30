@@ -36,7 +36,7 @@ func e2eConfig(b VerbsBackend) Config {
 	return Config{Backend: b, PollerNum: 2, SQDepth: 64, CQDepth: 2048, SlabSize: 2 << 20, MaxPinnedMemory: 192 << 20}
 }
 
-func e2eManager(t *testing.T, cfg Config) *Manager {
+func e2eManager(t testing.TB, cfg Config) *Manager {
 	t.Helper()
 	m, err := NewManager(cfg)
 	if err != nil {
@@ -63,11 +63,16 @@ func e2eFabric(t *testing.T) *FakeVerbs {
 
 func serveE2E(t *testing.T, onRequest netpoll.OnRequest, opts ...Option) (string, func()) {
 	t.Helper()
+	return serveE2EAt(t, "127.0.0.1", onRequest, opts...)
+}
+
+func serveE2EAt(t testing.TB, host string, onRequest netpoll.OnRequest, opts ...Option) (string, func()) {
+	t.Helper()
 	loop, err := NewEventLoop(onRequest, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := CreateListener("rdma", "127.0.0.1:0")
+	ln, err := CreateListener("rdma", net.JoinHostPort(host, "0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,12 +148,24 @@ func exchangeRPC(c netpoll.Connection, size, client, round int) error {
 }
 
 func TestE2EMixedRPCEchoAndBatchedShutdown(t *testing.T) {
+	testMixedRPCEchoAndBatchedShutdown(t, "127.0.0.1", func(t *testing.T) (*Manager, *Manager) {
+		f := e2eFabric(t)
+		t.Cleanup(func() {
+			if n := f.RNRCount(); n != 0 {
+				t.Errorf("fake RNR count: %d", n)
+			}
+		})
+		cfg := e2eConfig(f)
+		return e2eManager(t, cfg), e2eManager(t, cfg)
+	})
+}
+
+func testMixedRPCEchoAndBatchedShutdown(t *testing.T, host string, endpoints func(*testing.T) (*Manager, *Manager)) {
+	t.Helper()
 	for _, clients := range []int{64, 256} {
 		t.Run(fmt.Sprintf("c=%d", clients), func(t *testing.T) {
-			f := e2eFabric(t)
-			cfg := e2eConfig(f)
-			server, client := e2eManager(t, cfg), e2eManager(t, cfg)
-			addr, shutdown := serveE2E(t, echoRPC, WithManager(server), WithReadTimeout(10*time.Second), WithWriteTimeout(10*time.Second))
+			server, client := endpoints(t)
+			addr, shutdown := serveE2EAt(t, host, echoRPC, WithManager(server), WithReadTimeout(10*time.Second), WithWriteTimeout(10*time.Second))
 			dialer := NewDialer(WithDialManager(client))
 			conns := make([]netpoll.Connection, clients)
 			// Keep every connection alive while limiting concurrent handshake allocations.
@@ -229,8 +246,8 @@ func TestE2EMixedRPCEchoAndBatchedShutdown(t *testing.T) {
 			}
 			for _, m := range []*Manager{server, client} {
 				s := m.Stats()
-				if s.ActiveConns|s.RXSlotsInUse|s.TXSlotsInUse|s.LeaseBlocksInUse|s.StaticRingsInUse|s.RNRErrors|s.CQEsError|s.AsyncErrors != 0 || f.RNRCount() != 0 {
-					t.Fatalf("resources or CQ/RNR errors after shutdown: %+v, RNR=%d", s, f.RNRCount())
+				if s.ActiveConns|s.RXSlotsInUse|s.TXSlotsInUse|s.LeaseBlocksInUse|s.StaticRingsInUse|s.RNRErrors|s.CQEsError|s.AsyncErrors != 0 {
+					t.Fatalf("resources or CQ/RNR errors after shutdown: %+v", s)
 				}
 			}
 		})

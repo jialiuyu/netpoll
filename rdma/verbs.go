@@ -26,6 +26,8 @@ type VerbsBackend interface {
 	QueryGIDs(dev *Device, port uint8) ([]GIDEntry, error)
 	AllocPD(*Device) (*PD, error)
 	DeallocPD(*PD) error
+	// Native registration accepts an off-heap mmap slab from the pool allocator.
+	// The pool retains the mapping until deregistration has succeeded.
 	RegisterMR(*PD, []byte, AccessFlags) (*MR, error)
 	DeregisterMR(*MR) error
 	// CreateCQ dedicates the CQ to one poller for polling, notification and
@@ -50,10 +52,6 @@ type VerbsBackend interface {
 	NextAsyncEvent(context.Context, *Device) (AsyncEvent, error)
 }
 
-type Device struct {
-	NumCompVectors, MaxCQE, MaxInlineData int
-}
-
 type PortAttr struct {
 	Active    bool
 	ActiveMTU uint8 // Verbs MTU code, matching QPPath.MTU.
@@ -66,20 +64,6 @@ type GIDEntry struct {
 	Index  int
 	GID    [16]byte
 	RoCEv2 bool
-}
-
-// PD is an opaque protection domain. Handles and capability fields are
-// immutable to the caller throughout their lifetime.
-type PD struct{ _ byte } // Non-zero size gives each allocated handle a distinct address.
-
-type (
-	CQ struct{ FD int } // FD is borrowed for polling. Only DrainCompEvents reads it.
-	QP struct{ Number uint32 }
-)
-
-type MR struct {
-	Addr       uint64
-	LKey, RKey uint32
 }
 
 type AccessFlags uint8

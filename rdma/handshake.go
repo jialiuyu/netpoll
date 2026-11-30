@@ -247,6 +247,9 @@ func (h *oobHandshake) prepare(target WriteTargetMode) error {
 		return errManagerClosed
 	}
 	h.local.Flags = helloFlags(h.cfg)
+	if h.local.MaxInlineData == 0 {
+		h.local.Flags &^= HelloFlagCapInline
+	}
 	h.local.GID, h.local.LID, h.local.MTU = gid.GID, port.LID, port.ActiveMTU
 	h.gidIndex, h.local.PSN = gid.Index, binary.BigEndian.Uint32(psn[:])
 	return nil

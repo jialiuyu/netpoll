@@ -12,9 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !(linux && rdma)
+//go:build !(linux && rdma && cgo)
 
 package rdma
 
 // DefaultVerbsBackend selects the native backend. Simulations explicitly inject NewFakeVerbs.
 func DefaultVerbsBackend() (VerbsBackend, error) { return nil, errBackendUnavailable }
+
+// The default handles contain only portable capabilities and identifiers.
+type Device struct {
+	NumCompVectors, MaxCQE, MaxInlineData int
+}
+
+// PD is an opaque protection domain. Handles and capability fields are
+// immutable to the caller throughout their lifetime.
+type PD struct{ _ byte } // Non-zero size gives each allocated handle a distinct address.
+
+type (
+	CQ struct{ FD int } // FD is borrowed for polling. Only DrainCompEvents reads it.
+	QP struct{ Number uint32 }
+)
+
+type MR struct {
+	Addr       uint64
+	LKey, RKey uint32
+}
+
+func (*QP) inlineLimit(configured int) int { return configured }
+
+func registerMappedSlab(b VerbsBackend, pd *PD, data []byte, access AccessFlags) (*MR, error) {
+	return b.RegisterMR(pd, data, access)
+}

@@ -193,7 +193,7 @@ func (m *Manager) bindQP(h pollerHandler, bind func(*managedQP)) (*managedQP, er
 			last = err
 			continue
 		}
-		q, err := m.backend.CreateQP(m.pd, p.cq, m.cfg.SQDepth, m.cfg.RQDepth)
+		q, err := m.createQP(p.cq)
 		if err != nil {
 			return nil, err
 		}
@@ -226,6 +226,17 @@ func (m *Manager) bindQP(h pollerHandler, bind func(*managedQP)) (*managedQP, er
 		return c, nil
 	}
 	return nil, last
+}
+
+// Hardware negotiates inline capacity at QP creation. Pass the configured
+// limit to providers supporting that step before preparing the wire hello.
+func (m *Manager) createQP(cq *CQ) (*QP, error) {
+	if b, ok := m.backend.(interface {
+		createQPWithInline(*PD, *CQ, int, int, int) (*QP, error)
+	}); ok {
+		return b.createQPWithInline(m.pd, cq, m.cfg.SQDepth, m.cfg.RQDepth, m.cfg.MaxInlineData)
+	}
+	return m.backend.CreateQP(m.pd, cq, m.cfg.SQDepth, m.cfg.RQDepth)
 }
 
 // watchOOB borrows the socket until connection teardown. The shared monitor

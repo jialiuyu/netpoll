@@ -89,46 +89,54 @@ func connectTestPair(t *testing.T, cfg Config, rightRQDepth ...int) (*RDMAConnec
 	return a, b
 }
 
+var matrixPayloadSizes = []int{64, 1024, 4096, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20}
+
+// checkDataPlaneSize checks identical stream and routing invariants on both
+// the simulated QP pair and the native pair negotiated over TCP.
+func checkDataPlaneSize(t *testing.T, a, b *RDMAConnection, size int) {
+	t.Helper()
+	before := a.manager.Stats()
+	src := make([]byte, size)
+	for i := range src {
+		src[i] = byte(i ^ (i >> 8) ^ (i >> 16))
+	}
+	a.SetWriteTimeout(5 * time.Second)
+	b.SetReadTimeout(5 * time.Second)
+	sent := make(chan error, 1)
+	go func() { _, err := a.Write(src); sent <- err }()
+	data, err := b.Reader().Next(size)
+	if err != nil {
+		t.Fatalf("read %d: %v, sender=%+v receiver=%+v", size, err, a.manager.Stats(), b.manager.Stats())
+	}
+	match := bytes.Equal(data, src)
+	if err = b.Reader().Release(); err != nil {
+		t.Fatal(err)
+	}
+	if !match {
+		t.Fatal("byte stream changed")
+	}
+	if err = <-sent; err != nil {
+		t.Fatal(err)
+	}
+	after := a.manager.Stats()
+	useSend := a.cfg.DataMode == DataModeSendOnly || a.cfg.DataMode == DataModeHybrid && size <= a.cfg.LargeWriteThreshold
+	if useSend {
+		if after.SendBytes-before.SendBytes != uint64(size) || after.WriteBytes != before.WriteBytes {
+			t.Fatal("unexpected SEND routing", before, after)
+		}
+	} else if after.WriteBytes-before.WriteBytes != uint64(size) || after.SendBytes != before.SendBytes {
+		t.Fatal("unexpected WRITE routing", before, after)
+	}
+}
+
 func TestConnectionDataPlaneMatrix(t *testing.T) {
 	for _, mode := range []DataMode{DataModeHybrid, DataModeSendOnly, DataModeWriteImmOnly} {
 		for _, target := range []WriteTargetMode{WriteTargetLease, WriteTargetStaticRing} {
 			t.Run(fmt.Sprintf("mode%d-target%d", mode, target), func(t *testing.T) {
 				cfg := Config{DataMode: mode, WriteTargetMode: target}
 				a, b := connectTestPair(t, cfg)
-				for _, size := range []int{64, 1024, 4096, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20} {
-					t.Run(fmt.Sprint(size), func(t *testing.T) {
-						before := a.manager.Stats()
-						src := make([]byte, size)
-						for i := range src {
-							src[i] = byte(i ^ (i >> 8) ^ (i >> 16))
-						}
-						a.SetWriteTimeout(5 * time.Second)
-						b.SetReadTimeout(5 * time.Second)
-						sent := make(chan error, 1)
-						go func() { _, err := a.Write(src); sent <- err }()
-						data, err := b.Reader().Next(size)
-						if err != nil {
-							t.Fatalf("read %d: %v, sender=%+v receiver=%+v", size, err, a.manager.Stats(), b.manager.Stats())
-						}
-						if !bytes.Equal(data, src) {
-							t.Fatal("byte stream changed")
-						}
-						if err = b.Reader().Release(); err != nil {
-							t.Fatal(err)
-						}
-						if err = <-sent; err != nil {
-							t.Fatal(err)
-						}
-						after := a.manager.Stats()
-						useSend := mode == DataModeSendOnly || mode == DataModeHybrid && size <= a.cfg.LargeWriteThreshold
-						if useSend {
-							if after.SendBytes-before.SendBytes != uint64(size) || after.WriteBytes != before.WriteBytes {
-								t.Fatal("unexpected SEND routing", before, after)
-							}
-						} else if after.WriteBytes-before.WriteBytes != uint64(size) || after.SendBytes != before.SendBytes {
-							t.Fatal("unexpected WRITE routing", before, after)
-						}
-					})
+				for _, size := range matrixPayloadSizes {
+					t.Run(fmt.Sprint(size), func(t *testing.T) { checkDataPlaneSize(t, a, b, size) })
 				}
 				s := a.manager.Stats()
 				if mode != DataModeWriteImmOnly && s.SendPackets == 0 || mode != DataModeSendOnly && s.WriteChains == 0 {

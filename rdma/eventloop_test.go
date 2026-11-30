@@ -44,6 +44,26 @@ func TestRDMAListenerNetworkAndClose(t *testing.T) {
 	verbsOK(t, err)
 	defer stalled.Close()
 	l := ln.(*RDMAListener)
+	t.Cleanup(func() {
+		_ = l.Close()
+		waitForFDTest(t, l.done)
+		// Stand-alone Accept may have initialized the process-wide manager on
+		// a tagged Linux build. Join late initialization without opening a device.
+		defaultSource.mu.Lock()
+		if op := defaultSource.pending; op != nil {
+			defaultSource.mu.Unlock()
+			waitForFDTest(t, op.done)
+			defaultSource.mu.Lock()
+		}
+		m := defaultSource.owned
+		defaultSource.mu.Unlock()
+		if m != nil {
+			verbsOK(t, m.Close())
+			if stats := m.Stats(); stats.ActiveConns|stats.PinnedBytes|stats.RXSlotsInUse|stats.TXSlotsInUse|stats.LeaseBlocksInUse|stats.StaticRingsInUse != 0 {
+				t.Fatal(stats)
+			}
+		}
+	})
 	awaitTransport(t, "standalone RDMA handshake", func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()

@@ -219,7 +219,7 @@ func (p *mrPool) grow(class int) error {
 	if class != class4K {
 		access |= AccessRemoteWrite
 	}
-	mr, err := p.backend.RegisterMR(p.pd, data, access)
+	mr, err := registerMappedSlab(p.backend, p.pd, data, access)
 	if err != nil {
 		return errors.Join(err, unix.Munmap(data))
 	}

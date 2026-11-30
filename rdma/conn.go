@@ -158,6 +158,7 @@ func prepareConnection(m *Manager, local, remote net.Addr, deadline time.Time, t
 		beginShutdown: c.stopPosting, drained: c.flowDrained, hasUnfencedTail: c.flowHasTail, onDestroyed: c.destroyFlow,
 	}, func(q *managedQP) {
 		c.transport = q
+		c.cfg.MaxInlineData = q.qp.inlineLimit(c.cfg.MaxInlineData)
 		q.reset = true
 		q.beforeClose = c.quiesce
 		q.afterDestroy = c.releaseConnection

@@ -24,4 +24,4 @@ import (
 // The requester may retry after outstanding references or DMA complete.
 var ErrPoolBusy = errors.New("rdma: MR pool busy")
 
-var errBackendUnavailable = netpoll.Exception(netpoll.ErrUnsupported, "RDMA backend requires Linux and the rdma build tag")
+var errBackendUnavailable = netpoll.Exception(netpoll.ErrUnsupported, "RDMA backend requires Linux, cgo and the rdma build tag")
